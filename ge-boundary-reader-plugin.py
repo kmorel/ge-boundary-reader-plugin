@@ -22,16 +22,6 @@ class GENESISBoundaryCollectionReader(VTKPythonAlgorithmBase):
             outputType="vtkPartitionedDataSetCollection"
         )
         self.FileName = None
-        self._SurfaceNames = [
-            'AIRFOIL',
-            'BACK',
-            'BOTTOM',
-            'CYLINDER',
-            'FRONT',
-            'INLET',
-            'OUTLET',
-            'TOP',
-        ]
 
     @smproperty.stringvector(name="FileName")
     @smdomain.filelist()
@@ -43,29 +33,35 @@ class GENESISBoundaryCollectionReader(VTKPythonAlgorithmBase):
     def GetFileName(self):
         return self.FileName
     
-    def _surface_in_filename(self, filename):
-        for surface in self._SurfaceNames:
-            if surface in filename:
-                return surface
-        return None
+    def _display_name_from_filename(self, filename):
+        base_name = os.path.basename(filename)
+        if base_name.endswith(".fides.json"):
+            base_name = base_name[:-len(".fides.json")]
+
+        # Remove everything from the start through the first "bp_".
+        marker = "bp_"
+        marker_idx = base_name.find(marker)
+        if marker_idx != -1:
+            base_name = base_name[marker_idx + len(marker):]
+
+        return base_name
 
     def _discover_files(self):
         base_dir = os.path.dirname(self.FileName)
-        base_name = os.path.basename(self.FileName)
-
-        selected_name = self._surface_in_filename(base_name)
-        if not selected_name:
-            vtkOutputWindow.GetInstance().DisplayWarningText("GENESIS Boundary Collection Reader: The selected file does not appear to be a boundary file. It would be better to load this file with the Fides reader.\n\n")
-            return [self.FileName]
-
-        prefix, _, suffix = base_name.partition(selected_name)
-
         all_files = []
-        for surface in self._SurfaceNames:
-            fullpath = os.path.join(base_dir, prefix + surface + suffix)
-            if os.path.exists(fullpath):
-                all_files.append(fullpath)
 
+        is_aver = 'aver' in self.FileName
+        for entry in os.listdir(base_dir):
+            if entry.endswith("fides.json") and not entry.endswith("volume.fides.json"):
+                fullpath = os.path.join(base_dir, entry)
+                if os.path.isfile(fullpath):
+                    if is_aver and 'aver' in entry:
+                        all_files.append(fullpath)
+                    elif not is_aver and 'aver' not in entry:
+                        all_files.append(fullpath)
+
+        # Keep ordering deterministic for stable pipeline behavior.
+        all_files.sort()
         return all_files
 
     def RequestData(self, request, inInfo, outInfo):
@@ -81,9 +77,6 @@ class GENESISBoundaryCollectionReader(VTKPythonAlgorithmBase):
         # Create VTK grouping filter
         group = vtkGroupDataSetsFilter()
 
-        # Important: configure grouping behavior if needed
-        # group.SetOutputTypeToPartitionedDataSetCollection()
-
         for index, file in enumerate(files):
             try:
                 reader = vtkFidesReader()
@@ -91,12 +84,12 @@ class GENESISBoundaryCollectionReader(VTKPythonAlgorithmBase):
                 reader.Update()
 
                 group.AddInputConnection(reader.GetOutputPort())
-                surface = self._surface_in_filename(file)
+                surface = self._display_name_from_filename(file)
                 if (surface):
                     group.SetInputName(index, surface)
 
             except Exception as e:
-                print(f"Failed to read {f}: {e}")
+                print(f"Failed to read {file}: {e}")
 
         # Execute grouping
         group.Update()
@@ -104,5 +97,10 @@ class GENESISBoundaryCollectionReader(VTKPythonAlgorithmBase):
         # Copy result to output
         output = vtk.vtkDataObject.GetData(outInfo)
         output.ShallowCopy(group.GetOutputDataObject(0))
-
+        number_of_datasets = output.GetNumberOfPartitionedDataSets()
+        for i in range(number_of_datasets):
+            name = output.GetMetaData(i).Get(vtk.vtkCompositeDataSet.NAME())
+            if name.endswith("_mesh"):
+                name = name[:-len("_mesh")]
+            output.GetMetaData(i).Set(vtk.vtkCompositeDataSet.NAME(), name)
         return 1
